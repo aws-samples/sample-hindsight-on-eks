@@ -21,7 +21,7 @@ For optional SAML/OIDC federation setup, see [`docs/federation.md`](docs/federat
 ## Prerequisites
 
 - AWS CLI configured with appropriate credentials (`aws configure`)
-- Terraform >= 1.5.0
+- Terraform >= 1.7.0
 - kubectl
 - Python 3 (for auth scripts — no pip packages required)
 - A Cognito User Pool with an identity provider configured (e.g., your IdP)

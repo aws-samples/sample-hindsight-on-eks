@@ -8,7 +8,7 @@ The **default** path is fully self-contained: Terraform creates a sample Cognito
 
 - AWS account with admin-level credentials (an IAM role with `AdministratorAccess` is sufficient for the initial apply; you can scope it down afterward).
 - AWS CLI configured: `aws configure --profile <your-profile>`
-- Terraform >= 1.5.0
+- Terraform >= 1.7.0
 - `kubectl` >= 1.28
 - macOS or Linux (the sample's helper scripts assume Bash; Windows users can use WSL2).
 

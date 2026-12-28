@@ -11,17 +11,15 @@ resource "aws_secretsmanager_secret" "hindsight_api_keys" {
   tags        = local.tags
 }
 
-# Seed the secret with an empty structure (rotation Lambda populates it)
-resource "aws_secretsmanager_secret_version" "hindsight_api_keys_initial" {
-  secret_id = aws_secretsmanager_secret.hindsight_api_keys.id
-  secret_string = jsonencode({
-    by_user         = {}
-    by_key          = {}
-    previous_by_key = {}
-  })
+# No Terraform-managed secret version: the rotation Lambda owns the secret
+# value and handles an empty secret on first run. A Terraform-managed seed
+# version is eventually purged by Secrets Manager after repeated rotations,
+# which makes Terraform re-create it and overwrite the live keys.
+removed {
+  from = aws_secretsmanager_secret_version.hindsight_api_keys_initial
 
   lifecycle {
-    ignore_changes = [secret_string]
+    destroy = false
   }
 }
 
