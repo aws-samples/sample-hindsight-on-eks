@@ -4,17 +4,15 @@
 
 [Hindsight](https://github.com/vectorize-io/hindsight) is a persistent memory system for AI agents, exposed over MCP (Model Context Protocol). Agents call `retain`, `recall`, and `reflect` tools to write conversation facts, retrieve relevant context, and synthesize reasoned answers from prior sessions. Memory is stored in PostgreSQL with `pgvector` for embeddings, file content lives in object storage, and inference (LLM, embeddings, reranker) is delegated to a configurable backend.
 
-This sample deploys a self-hosted Hindsight reference stack on AWS: EKS Fargate hosts the Hindsight API, worker, and control plane pods; Aurora Serverless v2 provides PostgreSQL with `pgvector`; S3 backs file storage; and Bedrock provides all model calls. Authentication is handled by Cognito — OAuth 2.1 PKCE for MCP clients and OIDC at the ALB for the dashboard. A pair of Lambda functions implement a per-user API key system that gives plugins and scripts a stable token without each developer needing AWS credentials.
+This sample deploys a self-hosted Hindsight reference stack on AWS: EKS Fargate hosts the Hindsight API, worker, and control plane pods; Aurora Serverless v2 provides PostgreSQL with `pgvector`; S3 backs file storage; and Bedrock provides all model calls. Authentication is handled by Cognito — OAuth 2.1 PKCE for MCP clients, OIDC at the ALB for the dashboard, and Cognito JWT validation at the ALB for every API request. Plugins and scripts send a Cognito JWT too; there are no static API keys.
 
-What makes this deployment notable: per-user `hsk_*` API keys rotated daily with a 24-hour grace window so plugins never break at the rotation boundary; a Cognito-only default that requires zero external infrastructure to bring up; and a bring-your-own-domain model where the only prerequisite is a Route 53 hosted zone you control. Federation with an external SAML or OIDC IdP is fully supported but optional — see `docs/federation.md` if you want to wire your existing identity provider into the Cognito user pool.
+What makes this deployment notable: the ALB rejects unauthenticated API traffic before it reaches the app, so nothing on the API host (including FastAPI's `/docs` and `/metrics`) is reachable without a Cognito JWT; a Cognito-only default that requires zero external infrastructure to bring up; and a bring-your-own-domain model where the only prerequisite is a Route 53 hosted zone you control. Federation with an external SAML or OIDC IdP is fully supported but optional — see `docs/federation.md` if you want to wire your existing identity provider into the Cognito user pool.
 
 ## Component diagram
 
-The deployment runs three flows that share a few nodes (Cognito, the API pod,
-Secrets Manager): the MCP request/inference path, on-demand API-key retrieval,
-and the daily key rotation.
-
 ![Component diagram: client, ingress & identity, EKS workloads (Fargate or Auto Mode), storage, Bedrock, and the per-user API key lifecycle](diagrams/component-diagram.drawio.svg)
+
+> The diagram still shows the per-user API key path (Lambdas, API Gateway, Secrets Manager). That path has been removed; all clients now authenticate with Cognito JWTs.
 
 ## Components
 
@@ -33,10 +31,13 @@ and the daily key rotation.
 - Hindsight pods access via IRSA
 
 ### ALB + Ingress
-- Two ingresses share one ALB via ingress group `hindsight`:
-  - `<your-domain>` → API (port 8888)
+- Three ingresses share one ALB via ingress group `hindsight` (public mode):
   - `cp.<your-domain>` → Control Plane (port 3000), with ALB OIDC auth via Cognito
+  - `<your-domain>/.well-known/oauth-*` → API, unauthenticated OAuth discovery
+  - `<your-domain>` → API (port 8888), with ALB JWT validation against the Cognito pool
 - TLS via ACM cert covering both hostnames
+- AWS Load Balancer Controller v2.17.1 (Helm chart 1.17.1); `jwt-validation` needs v2.15 or later
+- See [ALB rules](#alb-rules) for the order and what each rule does
 
 ### Cognito
 - One user pool with two app clients:
@@ -52,37 +53,30 @@ and the daily key rotation.
 
 ### Custom auth extension
 - `CognitoTenantExtension` (Python) deployed to the API pod via ConfigMap + volume mount at `/app/hindsight_cognito_auth`
-- Validates Cognito JWTs against JWKS and per-user API keys against an in-memory map
+- Validates Cognito JWTs against JWKS and checks the token's app client against an allow-list (see [Token allow-list](#token-allow-list))
+- Also accepts the internal dataplane key, which only the Control Plane uses, in-cluster over service DNS (never through the ALB)
 - Source: `infra/hindsight/extensions/hindsight_cognito_auth/`
-
-### Per-user API key system
-- **Rotation Lambda** (cron, daily 05:00 UTC) — lists Cognito users, generates a `hsk_*` key per user, stores both current + previous keys in Secrets Manager, syncs the key map to a K8s secret, then triggers a rolling restart of the API deployment.
-- **Retrieval Lambda** (HTTP, behind API Gateway) — reads the user's identity from a Cognito-validated JWT and returns their current API key in the response body.
-- API Gateway domain: `auth.<your-domain>` (separate from the main API)
-- Both keys (current + previous) are valid for a 24-hour grace window during rotation, so users don't see breakage at the rotation boundary.
 
 ## Data flow
 
 ### MCP request path
 1. Client opens browser, completes Cognito PKCE flow.
 2. Client gets a Cognito access token (12-hour validity).
-3. Client sends MCP request → ALB → API pod.
-4. API pod's `CognitoTenantExtension` validates the JWT against Cognito's JWKS.
+3. Client sends MCP request → ALB, which validates the JWT → API pod.
+4. API pod's `CognitoTenantExtension` validates the JWT against Cognito's JWKS and checks the client allow-list.
 5. API pod processes retain/recall/reflect, persisting state to Aurora and reading/writing files in S3.
 
-### Per-user API key path (plugins, scripts)
-1. User runs `hindsight-auth.sh` → opens browser, completes Cognito PKCE flow.
-2. Script exchanges code for access token.
-3. Script calls `auth.<your-domain>/my-key` with the token in the Authorization header.
-4. Get-Key Lambda validates the JWT, looks up the user's key from Secrets Manager.
-5. Script caches `hsk_*` to `~/.hindsight/token` (mode 0600).
-6. Plugins use the `hsk_*` directly with `Authorization: Bearer hsk_...` headers.
+### Plugin and script path
+1. The coding-agents plugin runs the command in `apiHeadersCommand` (scripts use `HINDSIGHT_API_TOKEN` or `HINDSIGHT_API_TOKEN_COMMAND`). The command prints a Cognito ID or access token from an allow-listed client.
+2. The client sends `Authorization: Bearer <JWT>` → ALB, which validates the JWT → API pod.
+3. The auth extension validates the JWT again and checks the allow-list.
+4. On a 401 the plugin re-runs the command and retries once.
 
 ## Key design decisions
 
-### Why per-user API keys (instead of relying on JWTs alone)
+### Why Cognito JWTs only (no per-user API keys)
 
-JWTs are great for interactive MCP sessions — short lifetime, refreshed automatically by the OAuth client — but the OAuth dance is awkward in non-interactive contexts like CI jobs, plugin background hooks, and small shell scripts. A stable per-user API key sidesteps that: each developer gets one `hsk_*` token tied to their Cognito identity, and revoking access is just disabling the user in the pool. No AWS credentials are needed on developer laptops. The 24-hour rotation grace window means a daily key rotation never breaks a plugin mid-session, since both the current and previous keys remain valid until the next rotation.
+Earlier versions issued each user a static `Bearer` key, rotated daily by a Lambda and fetched through an API Gateway endpoint. Static bearer keys are not an acceptable way to authenticate to a publicly reachable endpoint: they are long-lived, copyable, and not tied to a sign-in. Cognito JWTs are short-lived, signed, and issued only after a Cognito (or federated IdP) sign-in, so the ALB can validate them itself. Removing the keys also removed the Lambdas, the API Gateway, the Secrets Manager secret, and the post-deploy patch that mounted the keys into the API pod. Plugins that need a token in the background get one from a command (`apiHeadersCommand`), which the plugin re-runs when the token expires.
 
 ### Why LiteLLM proxy (instead of direct Bedrock)
 
@@ -117,8 +111,27 @@ Anyone who can run `terraform apply` against an AWS account can also run `aws co
 
 - IRSA for all pod → AWS access; no static credentials in K8s.
 - Cognito JWTs verified against JWKS; signing keys cached in-memory for 10 minutes.
-- API keys are 32-hex tokens stored in Secrets Manager and a K8s secret; rotated daily; previous key remains valid for a 24-hour grace window.
-- ALB security group permits 443 from `0.0.0.0/0` because the Control Plane is gated by Cognito OIDC at the ALB and the API is gated by the in-pod auth extension. Optionally, a `my_ip` tfvar can additionally restrict to a specific CIDR for hardening.
+- With `public_endpoint = true`, every API request needs a valid Cognito JWT at the ALB, and the auth extension validates it again in the pod. Only the OAuth discovery paths are public.
+- Tokens are accepted only from allow-listed app clients (see [Token allow-list](#token-allow-list)).
+- ALB security group permits 443 from `alb_ingress_cidrs` (default `["0.0.0.0/0"]`), because auth is enforced at the ALB. Narrow it to restrict who can connect; set it to `[]` to remove all inbound rules, for example for incident containment. Port 80 (HTTP→HTTPS redirect) is opened only to `my_ip` when set, and is also closed when `alb_ingress_cidrs = []`.
+- In local mode (`public_endpoint = false`) the ALB is internal, there is no ALB JWT validation, and you reach the services by `kubectl port-forward`. The auth extension still requires a JWT.
+
+### ALB rules
+
+In public mode the shared ALB's HTTPS listener evaluates rules in this order:
+
+1. **Control Plane** (`group.order` 1): host `cp.<your-domain>`. ALB OIDC authentication via the Cognito hosted UI, then forward to the Control Plane.
+2. **OAuth discovery** (`group.order` 5): host `<your-domain>`, paths `/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/*` and `/.well-known/oauth-authorization-server`. No authentication, because MCP clients read these documents before they sign in.
+3. **API** (`group.order` 10): host `<your-domain>`, all other paths. The `alb.ingress.kubernetes.io/jwt-validation` annotation makes the ALB check the token's signature (pool JWKS) and issuer. Requests without a valid JWT get a 401 from the ALB and never reach the app. This covers FastAPI's `/docs`, `/redoc`, `/openapi.json`, `/metrics`, `/version` and `/health`, which were previously reachable without authentication.
+4. **Default action**: any other Host header, or a request by bare IP, gets a 404.
+
+### Token allow-list
+
+The ALB checks that a token comes from the user pool. The auth extension (`tenant.py`) then checks which app client issued it:
+
+- Access tokens are matched on the `client_id` claim; ID tokens on `aud`. Any other `token_use` is rejected.
+- The MCP client is always allowed. Extra clients from the same pool, such as a CLI that issues ID tokens, go in `cognito_allowed_client_ids` (default `[]`), passed to the pod as `HINDSIGHT_API_TENANT_COGNITO_ALLOWED_CLIENT_IDS`.
+- Tokens from any other client are rejected. (Earlier versions skipped this check when a token had no `client_id`.)
 - The state file is local (`*.tfstate` is in `.gitignore`). For team deployments, configure an S3 backend with state locking. This sample does not include an S3 backend by default.
 
 ## Repo structure
@@ -133,10 +146,9 @@ Anyone who can run `terraform apply` against an AWS account can also run `aws co
 ├── infra/hindsight/     (single flat Terraform root)
 │   ├── *.tf
 │   ├── extensions/      (custom Cognito auth extension, deployed as ConfigMap)
-│   ├── lambda/          (rotate-api-keys, get-api-key, layers/)
+│   ├── lb-controller-crds/ (vendored AWS Load Balancer Controller CRDs)
 │   └── values/          (Helm values overrides)
-└── config/              (auth scripts and bank configuration tooling)
+└── config/              (bank configuration tooling)
     ├── banks/           (personal.py, shared.py — bank definitions)
-    ├── apply.py
-    └── hindsight-auth.{sh,py}
+    └── apply.py
 ```

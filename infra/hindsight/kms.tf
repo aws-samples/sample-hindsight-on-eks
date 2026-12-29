@@ -1,3 +1,5 @@
+data "aws_caller_identity" "current" {}
+
 # Customer-managed KMS key for encrypting data at rest across the deployment:
 # Aurora storage + Performance Insights, Secrets Manager secrets, and
 # API Gateway access logs. Using a single CMK keeps key management simple for

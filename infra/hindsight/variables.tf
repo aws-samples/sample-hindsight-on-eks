@@ -10,6 +10,24 @@ variable "project_name" {
   default     = "hindsight"
 }
 
+variable "alb_ingress_cidrs" {
+  description = "CIDRs allowed to reach the ALB on 443. Default is anywhere (auth is enforced at the ALB). Set to [] to block all inbound traffic, e.g. for incident containment."
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+}
+
+variable "cognito_allowed_client_ids" {
+  description = "Additional Cognito app client IDs (same pool) whose tokens the API accepts, e.g. a CLI client that issues ID tokens. The MCP client is always allowed."
+  type        = list(string)
+  default     = []
+}
+
+variable "coredns_addon_version" {
+  description = "Pinned CoreDNS EKS add-on version (Fargate mode). null tracks the EKS default for kubernetes_version, which can change between plans."
+  type        = string
+  default     = null
+}
+
 variable "my_ip" {
   description = "Your public IP address for ALB security group (CIDR notation). Optional — omit to rely solely on Cognito auth."
   type        = string

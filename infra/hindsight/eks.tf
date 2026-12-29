@@ -51,6 +51,7 @@ module "eks" {
   # In Auto Mode, CoreDNS runs on managed nodes and needs no patch.
   cluster_addons = local.auto_mode ? {} : {
     coredns = {
+      addon_version = var.coredns_addon_version
       configuration_values = jsonencode({
         computeType = "Fargate"
       })

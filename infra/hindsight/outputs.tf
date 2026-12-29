@@ -42,13 +42,15 @@ output "port_forward_commands" {
 }
 
 output "coding_agent_config" {
-  description = "Template ~/.hindsight/coding-agent.json for the @vectorize-io/hindsight-coding-agents plugin. Save it with mode 0600, then run config/hindsight-auth.sh to fill in apiToken."
+  description = "Template ~/.hindsight/coding-agent.json for the @vectorize-io/hindsight-coding-agents plugin. Save it with mode 0600 and replace the token command with one that prints a Cognito JWT from your user pool (ID or access token from an allow-listed client)."
   # The project- prefix matches the shared-bank naming rule in the auth extension
   # (tenant.py::_check_bank_access). dynamicBankId resolves one bank per git repo.
   value = jsonencode({
-    serverMode     = "self-hosted"
-    apiUrl         = local.hindsight_public_url
-    apiToken       = "<written by config/hindsight-auth.sh>"
+    serverMode = "self-hosted"
+    apiUrl     = local.hindsight_public_url
+    apiHeadersCommand = {
+      Authorization = "printf 'Bearer %s' \"$(<command that prints a Cognito JWT>)\""
+    }
     bankIdTemplate = "project-{gitProject}"
     dynamicBankId  = true
   })

@@ -60,40 +60,52 @@ resource "kubernetes_config_map" "cognito_extension" {
   depends_on = [kubernetes_namespace.hindsight]
 }
 
-# Security group for ALB (Cognito auth replaces IP allowlisting)
+# Security group for ALB. Access control is Cognito at the ALB (JWT validation
+# on the API host, OIDC on the Control Plane); alb_ingress_cidrs only narrows
+# who can connect. Set it to [] to take the ALB off the network entirely.
+# Attribute syntax so an empty list actually removes existing rules.
 resource "aws_security_group" "alb" {
   name_prefix = "${var.project_name}-alb-"
   vpc_id      = module.vpc.vpc_id
 
-  # HTTPS from anywhere (Cognito auth replaces IP allowlisting)
-  ingress {
-    description = "HTTPS from anywhere"
-    from_port   = 443
-    to_port     = 443
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
+  ingress = concat(
+    length(var.alb_ingress_cidrs) > 0 ? [{
+      description      = "HTTPS"
+      from_port        = 443
+      to_port          = 443
+      protocol         = "tcp"
+      cidr_blocks      = var.alb_ingress_cidrs
+      ipv6_cidr_blocks = []
+      prefix_list_ids  = []
+      security_groups  = []
+      self             = false
+    }] : [],
+    # HTTP only performs an HTTP->HTTPS redirect. Scoped to my_ip when
+    # provided and omitted otherwise, so port 80 is never open to the world.
+    var.my_ip != null && length(var.alb_ingress_cidrs) > 0 ? [{
+      description      = "HTTP for redirect (allowlisted)"
+      from_port        = 80
+      to_port          = 80
+      protocol         = "tcp"
+      cidr_blocks      = [var.my_ip]
+      ipv6_cidr_blocks = []
+      prefix_list_ids  = []
+      security_groups  = []
+      self             = false
+    }] : [],
+  )
 
-  # HTTP for redirect to HTTPS. Scoped to my_ip when provided; the ALB listener
-  # only performs an HTTP->HTTPS redirect, and Cognito enforces auth on HTTPS.
-  # Omitted entirely when my_ip is not set to avoid opening port 80 to the world.
-  dynamic "ingress" {
-    for_each = var.my_ip != null ? [var.my_ip] : []
-    content {
-      description = "HTTP for redirect (allowlisted)"
-      from_port   = 80
-      to_port     = 80
-      protocol    = "tcp"
-      cidr_blocks = [ingress.value]
-    }
-  }
-
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
+  egress = [{
+    description      = "All outbound (ALB to targets)"
+    from_port        = 0
+    to_port          = 0
+    protocol         = "-1"
+    cidr_blocks      = ["0.0.0.0/0"]
+    ipv6_cidr_blocks = []
+    prefix_list_ids  = []
+    security_groups  = []
+    self             = false
+  }]
 
   tags = local.tags
 }
@@ -130,7 +142,27 @@ resource "helm_release" "hindsight" {
   timeout = 600
   wait    = true
 
-  values = [file("${path.module}/values/hindsight.yaml")]
+  # With public_endpoint, the ALB rejects any API request without a valid
+  # Cognito JWT from the pool (alb.ingress.kubernetes.io/jwt-validation,
+  # LBC >= v2.15) and the API ingress is bound to hindsight_domain. Passed as
+  # a values document, not `set`: Helm parses `{...}` in --set as a list.
+  values = concat(
+    [file("${path.module}/values/hindsight.yaml")],
+    var.public_endpoint ? [yamlencode({
+      ingress = {
+        annotations = {
+          "alb.ingress.kubernetes.io/jwt-validation" = jsonencode({
+            jwksEndpoint = local.cognito_jwks_url
+            issuer       = local.cognito_issuer
+          })
+        }
+        hosts = [{
+          host  = var.hindsight_domain
+          paths = [{ path = "/", pathType = "Prefix", service = "api" }]
+        }]
+      }
+    })] : [],
+  )
 
   # Override values that depend on Terraform resources
   set {
@@ -231,6 +263,12 @@ resource "helm_release" "hindsight" {
     value = aws_cognito_user_pool_client.hindsight_mcp.id
   }
 
+  # Extra Cognito clients (same pool) whose tokens are accepted
+  set {
+    name  = "api.env.HINDSIGHT_API_TENANT_COGNITO_ALLOWED_CLIENT_IDS"
+    value = join("\\,", var.cognito_allowed_client_ids)
+  }
+
   # Advertised in OAuth discovery so MCP clients find Cognito (RFC 9728)
   set {
     name  = "api.env.HINDSIGHT_API_TENANT_PUBLIC_URL"
@@ -294,9 +332,6 @@ resource "helm_release" "hindsight" {
     value = "true"
   }
 
-  # Mount per-user API keys secret as environment variables
-  # The chart doesn't support extraEnvFrom natively, so we patch post-deploy below.
-
   depends_on = [
     helm_release.lb_controller,
     aws_rds_cluster_instance.hindsight,
@@ -304,47 +339,6 @@ resource "helm_release" "hindsight" {
     kubernetes_service.litellm_proxy,
     kubernetes_config_map.cognito_extension,
   ]
-}
-
-# Patch the API deployment to mount the per-user API keys secret as envFrom
-# The Hindsight Helm chart doesn't support extraEnvFrom, so we patch directly.
-# Runs after every Helm upgrade (the upgrade re-renders the deployment and drops
-# the patch). kubectl uses a temporary kubeconfig for this cluster only, built
-# from the same profile/region as the providers, so the caller's KUBECONFIG or
-# ~/.kube/config is never read or modified. The patch is skipped when the
-# secretRef is already present, so re-runs don't append duplicates.
-resource "null_resource" "patch_api_envfrom" {
-  triggers = {
-    helm_revision = helm_release.hindsight.metadata[0].revision
-  }
-
-  provisioner "local-exec" {
-    interpreter = ["bash", "-c"]
-    command     = <<-EOT
-      set -euo pipefail
-      KUBECONFIG_FILE="$(mktemp)"
-      export KUBECONFIG="$KUBECONFIG_FILE"
-      trap 'rm -f "$KUBECONFIG_FILE"' EXIT
-
-      aws eks update-kubeconfig \
-        --name "${module.eks.cluster_name}" \
-        --region "${var.aws_region}" \
-        --profile "${var.aws_profile}" >/dev/null
-
-      if kubectl get deployment hindsight-api -n hindsight \
-        -o jsonpath='{.spec.template.spec.containers[0].envFrom[*].secretRef.name}' \
-        | tr ' ' '\n' | grep -qx 'hindsight-api-keys'; then
-        echo "patch_api_envfrom: hindsight-api-keys already attached, skipping."
-        exit 0
-      fi
-
-      kubectl patch deployment hindsight-api -n hindsight \
-        --type=json \
-        -p '[{"op": "add", "path": "/spec/template/spec/containers/0/envFrom/-", "value": {"secretRef": {"name": "hindsight-api-keys"}}}]'
-    EOT
-  }
-
-  depends_on = [helm_release.hindsight]
 }
 
 # Data source to read the ALB hostname after the ingress is created
@@ -474,6 +468,65 @@ resource "kubernetes_ingress_v1" "control_plane_public" {
     # process this ingress's group.ingress.k8s.aws/<group> finalizer when Terraform
     # deletes it. Without these, NAT/IAM can be torn down in parallel, severing the
     # controller's egress and hanging the delete (see alb_drain in alb.tf).
+    module.vpc,
+    module.lb_controller_irsa,
+  ]
+}
+
+# Unauthenticated OAuth discovery documents (RFC 9728 / RFC 8414), PUBLIC only.
+# MCP clients read these before they have a token, so they are evaluated ahead
+# of the JWT-validated API ingress (group.order 10). Everything else on the API
+# host requires a valid Cognito JWT at the ALB.
+resource "kubernetes_ingress_v1" "oauth_discovery" {
+  count = var.public_endpoint ? 1 : 0
+
+  metadata {
+    name      = "hindsight-oauth-discovery"
+    namespace = kubernetes_namespace.hindsight.metadata[0].name
+    annotations = {
+      "alb.ingress.kubernetes.io/scheme"           = "internet-facing"
+      "alb.ingress.kubernetes.io/target-type"      = "ip"
+      "alb.ingress.kubernetes.io/group.name"       = "hindsight"
+      "alb.ingress.kubernetes.io/group.order"      = "5"
+      "alb.ingress.kubernetes.io/listen-ports"     = jsonencode([{ "HTTPS" = 443 }])
+      "alb.ingress.kubernetes.io/certificate-arn"  = aws_acm_certificate_validation.hindsight[0].certificate_arn
+      "alb.ingress.kubernetes.io/security-groups"  = aws_security_group.alb.id
+      "alb.ingress.kubernetes.io/healthcheck-path" = "/health"
+    }
+  }
+
+  spec {
+    ingress_class_name = "alb"
+
+    rule {
+      host = var.hindsight_domain
+      http {
+        dynamic "path" {
+          for_each = [
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/*",
+            "/.well-known/oauth-authorization-server",
+          ]
+          content {
+            path      = path.value
+            path_type = endswith(path.value, "/*") ? "ImplementationSpecific" : "Exact"
+            backend {
+              service {
+                name = "hindsight-api"
+                port {
+                  number = 8888
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [
+    helm_release.hindsight,
+    aws_acm_certificate_validation.hindsight,
     module.vpc,
     module.lb_controller_irsa,
   ]

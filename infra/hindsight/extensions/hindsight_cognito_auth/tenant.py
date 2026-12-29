@@ -1,6 +1,5 @@
 """CognitoTenantExtension — validates Cognito JWTs and enforces bank ownership."""
 
-import json
 import os
 import re
 from typing import Any
@@ -16,9 +15,9 @@ from hindsight_cognito_auth.oauth import protected_resource_metadata_url
 class CognitoTenantExtension(TenantExtension):
     """Validates Cognito JWTs via JWKS and returns TenantContext with user identity.
 
-    Also accepts:
-    - A static API key for internal service-to-service calls (CP -> API)
-    - Per-user API keys (rotated daily) for plugins and tooling
+    Also accepts a static API key for internal service-to-service calls
+    (Control Plane -> API, in-cluster only; with public_endpoint the ALB
+    requires a Cognito JWT on every public request).
 
     Bank ownership rules:
     - Personal banks (/mcp/{alias} or /mcp/{alias}-*): owner only
@@ -37,15 +36,20 @@ class CognitoTenantExtension(TenantExtension):
                 "Example: https://cognito-idp.us-west-2.amazonaws.com/us-west-2_xxxxxxxxx"
             )
 
-        self.client_id = config.get("cognito_client_id")
-        if not self.client_id:
+        # Allow-list of Cognito app client IDs whose tokens are accepted:
+        # the MCP client (cognito_client_id, also advertised in OAuth
+        # discovery) plus any extra clients in cognito_allowed_client_ids
+        # (comma-separated). Access tokens carry the client in "client_id";
+        # ID tokens carry it in "aud".
+        extra = config.get("cognito_allowed_client_ids") or ""
+        self.client_ids = {
+            c.strip() for c in [config.get("cognito_client_id") or "", *extra.split(",")] if c.strip()
+        }
+        if not config.get("cognito_client_id"):
             raise ValueError("HINDSIGHT_API_TENANT_COGNITO_CLIENT_ID is required.")
 
         # Internal API key for service-to-service calls (CP -> API)
         self._internal_api_key = os.environ.get("HINDSIGHT_CP_DATAPLANE_API_KEY")
-
-        # Per-user API keys (rotated daily, loaded from env)
-        self._user_api_keys = self._load_user_api_keys()
 
         # WWW-Authenticate challenge for 401s. resource_metadata points MCP
         # clients at the RFC 9728 document (served by CognitoOAuthExtension),
@@ -72,14 +76,6 @@ class CognitoTenantExtension(TenantExtension):
         if self._internal_api_key and token == self._internal_api_key:
             return TenantContext(schema_name="public")
 
-        # Check per-user API keys (rotated daily)
-        if token in self._user_api_keys:
-            alias = self._user_api_keys[token]
-            bank_id = self._extract_bank_id(context)
-            if bank_id:
-                self._check_bank_access(alias, bank_id)
-            return TenantContext(schema_name="public")
-
         try:
             signing_key = self._jwks_client.get_signing_key_from_jwt(token)
             # Cognito access tokens don't have an "aud" claim — they use "client_id".
@@ -92,12 +88,17 @@ class CognitoTenantExtension(TenantExtension):
                 options={"require": ["exp", "iss", "sub"], "verify_aud": False},
             )
 
-            # Verify client_id matches our expected MCP client
-            token_client_id = payload.get("client_id")
-            if token_client_id and token_client_id != self.client_id:
-                raise jwt.InvalidTokenError(
-                    f"Token client_id '{token_client_id}' does not match expected '{self.client_id}'"
-                )
+            # Cognito access tokens carry "client_id" and no "aud"; ID tokens
+            # carry the client in "aud". Require one of them to be allow-listed.
+            token_use = payload.get("token_use")
+            if token_use == "access":
+                token_client_id = payload.get("client_id")
+            elif token_use == "id":
+                token_client_id = payload.get("aud")
+            else:
+                raise jwt.InvalidTokenError(f"Unsupported token_use '{token_use}'")
+            if token_client_id not in self.client_ids:
+                raise jwt.InvalidTokenError(f"Token client '{token_client_id}' is not allowed")
         except jwt.ExpiredSignatureError:
             raise AuthenticationError(
                 "Token expired",
@@ -183,23 +184,3 @@ class CognitoTenantExtension(TenantExtension):
         # Only block if the bank_id matches another known pattern
         # For now, allow all access — ownership enforcement can be tightened later
         return
-
-    def _load_user_api_keys(self) -> dict:
-        """Load per-user API key maps from environment.
-
-        Expected format: JSON with 'by_key' and 'previous_by_key' maps.
-        Returns combined dict of key->alias for both current and previous keys.
-        """
-        raw = os.environ.get("HINDSIGHT_API_TENANT_USER_API_KEYS", "")
-        if not raw:
-            return {}
-
-        try:
-            data = json.loads(raw)
-            # Merge current and previous keys for grace period
-            combined = {}
-            combined.update(data.get("previous_by_key", {}))
-            combined.update(data.get("by_key", {}))  # Current keys take priority
-            return combined
-        except (ValueError, TypeError):
-            return {}

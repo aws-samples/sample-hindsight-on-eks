@@ -17,6 +17,19 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 API_URL = os.environ.get("HINDSIGHT_API_URL")
 API_TOKEN = os.environ.get("HINDSIGHT_API_TOKEN", "")
+# Optional shell command that prints a Cognito JWT (used when HINDSIGHT_API_TOKEN is unset)
+TOKEN_COMMAND = os.environ.get("HINDSIGHT_API_TOKEN_COMMAND", "")
+
+
+def _token_from_command(command: str) -> str:
+    """Run a shell command that prints a Cognito JWT; return "" on failure."""
+    import subprocess
+
+    try:
+        out = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=30, check=True)
+    except (subprocess.SubprocessError, OSError):
+        return ""
+    return out.stdout.strip()
 
 
 def main():
@@ -39,19 +52,17 @@ def main():
         parser.print_help()
         sys.exit(1)
 
-    if not API_TOKEN:
-        token_file = os.path.expanduser("~/.hindsight/token")
-        if os.path.exists(token_file):
-            with open(token_file) as f:
-                token = f.read().strip()
-            if token:
-                os.environ["HINDSIGHT_API_TOKEN"] = token
-                API_TOKEN = token
-                print(f"  Using cached token from {token_file}")
+    # The public endpoint only accepts a Cognito JWT from the user pool.
+    if not API_TOKEN and TOKEN_COMMAND:
+        API_TOKEN = _token_from_command(TOKEN_COMMAND)
+        if API_TOKEN:
+            os.environ["HINDSIGHT_API_TOKEN"] = API_TOKEN
+            print("  Using Cognito token from HINDSIGHT_API_TOKEN_COMMAND")
 
     if not API_TOKEN:
-        print("Error: HINDSIGHT_API_TOKEN not set.", file=sys.stderr)
-        print("Run ./hindsight-auth.sh first, then: export HINDSIGHT_API_TOKEN=$(cat ~/.hindsight/token)", file=sys.stderr)
+        print("Error: no Cognito token.", file=sys.stderr)
+        print("Set HINDSIGHT_API_TOKEN to a Cognito JWT from your user pool, or", file=sys.stderr)
+        print("HINDSIGHT_API_TOKEN_COMMAND to a command that prints one.", file=sys.stderr)
         sys.exit(1)
 
     if not API_URL:
