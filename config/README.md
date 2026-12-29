@@ -52,7 +52,7 @@ Don't export `HINDSIGHT_BANK_ID`. It pins the coding-agents plugin to one bank a
 
 - `python3 hindsight-token.py login` opens a browser once and caches the access, ID and refresh tokens in `~/.hindsight/cognito-tokens.json` (mode 0600; override with `HINDSIGHT_TOKEN_CACHE`).
 - `python3 hindsight-token.py` prints a valid access token. It refreshes when fewer than 5 minutes remain and never opens a browser. When the refresh token (12 hours) has expired it exits 1 with `run: hindsight-token.py login`.
-- `HINDSIGHT_AUTH_CALLBACK_PORT` (default `19876`) must be in the MCP client's callback URLs.
+- `HINDSIGHT_AUTH_CALLBACK_PORT` (default `19876`) must be in the MCP client's callback URLs. MCP clients use the same port, so don't run `login` during an MCP sign-in.
 
 Any other command that prints a JWT from an allow-listed app client also works: the MCP client (`terraform output mcp_client_id`) or one listed in `cognito_allowed_client_ids`. See [Authentication](../README.md#authentication) in the main README.
 

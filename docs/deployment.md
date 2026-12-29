@@ -162,7 +162,7 @@ terraform output -raw coding_agent_config | python3 -m json.tool > ~/.hindsight/
 chmod 600 ~/.hindsight/coding-agent.json
 ```
 
-In the file, replace `<repo>` in `apiHeadersCommand.Authorization` with the absolute path of your clone. The command already sets the Cognito domain and MCP client ID inline, because the plugin runs it without your shell profile. Sign in once:
+`apiHeadersCommand.Authorization` already points at `config/hindsight-token.py` in this clone (change the path if the plugin runs elsewhere). The command already sets the Cognito domain and MCP client ID inline, because the plugin runs it without your shell profile. Sign in once:
 
 ```bash
 HINDSIGHT_COGNITO_DOMAIN="$(terraform output -raw cognito_hosted_ui_domain)" \

@@ -69,7 +69,7 @@ python3 config/hindsight-token.py         # prints a valid access token
 
 - `login` caches the access, ID and refresh tokens in `~/.hindsight/cognito-tokens.json` (mode 0600; override with `HINDSIGHT_TOKEN_CACHE`).
 - Without arguments it never opens a browser. It refreshes the token when fewer than 5 minutes remain, and exits 1 with `run: hindsight-token.py login` once the refresh token has expired. The MCP client's refresh token lasts 12 hours, so you sign in about once a day.
-- `HINDSIGHT_AUTH_CALLBACK_PORT` (default `19876`) must be one of the MCP client's callback URLs (`http://localhost:19876/callback` is included).
+- `HINDSIGHT_AUTH_CALLBACK_PORT` (default `19876`) must be one of the MCP client's callback URLs (`http://localhost:19876/callback` is included). MCP clients use the same port for their OAuth callback, so don't run `hindsight-token.py login` while an MCP sign-in is in progress; it fails to bind the port.
 
 Any other command that prints a Cognito JWT from an allow-listed client also works. The auth extension accepts tokens from an explicit allow-list of app clients in the pool:
 
@@ -130,14 +130,14 @@ terraform output -raw coding_agent_config | python3 -m json.tool > ~/.hindsight/
 chmod 600 ~/.hindsight/coding-agent.json
 ```
 
-Replace `<repo>` with the absolute path of your clone, then sign in once with `python3 <repo>/config/hindsight-token.py login` (see [Getting a token](#getting-a-token)). The result looks like this:
+The script path is filled in from the clone you ran Terraform in; change it if the plugin runs on another machine. Sign in once with `python3 config/hindsight-token.py login` (see [Getting a token](#getting-a-token)). The result looks like this:
 
 ```json
 {
   "serverMode": "self-hosted",
   "apiUrl": "https://<your-domain>",
   "apiHeadersCommand": {
-    "Authorization": "printf 'Bearer %s' \"$(HINDSIGHT_COGNITO_DOMAIN=<prefix>.auth.<region>.amazoncognito.com HINDSIGHT_COGNITO_CLIENT_ID=<mcp client id> python3 <repo>/config/hindsight-token.py)\""
+    "Authorization": "printf 'Bearer %s' \"$(HINDSIGHT_COGNITO_DOMAIN=<prefix>.auth.<region>.amazoncognito.com HINDSIGHT_COGNITO_CLIENT_ID=<mcp client id> python3 /path/to/sample-hindsight-on-eks/config/hindsight-token.py)\""
   },
   "bankIdTemplate": "project-{gitProject}",
   "dynamicBankId": true
@@ -200,8 +200,10 @@ In a session inside a git repo, ask the agent to run `hindsight_diagnose`. You s
 
 If the bank is wrong, check the agent process's environment for a stale `HINDSIGHT_BANK_ID`. If
 requests get a 401, run the token command by hand: it must print a current JWT from an allow-listed
-client of the pool. If it asks you to log in, run `hindsight-token.py login`. Also check the agent's
-environment for a stale `HINDSIGHT_API_TOKEN`, which overrides `apiHeadersCommand`.
+client of the pool. A failing token command doesn't show up as its own error: `printf` still sends
+`Bearer ` with an empty token, and the plugin only sees the 401. If the command asks you to log in,
+run `hindsight-token.py login`. Also check the agent's environment for a stale `HINDSIGHT_API_TOKEN`,
+which overrides `apiHeadersCommand`.
 
 ### Caveats
 

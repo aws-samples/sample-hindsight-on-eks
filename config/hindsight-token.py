@@ -29,6 +29,7 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -77,13 +78,22 @@ def load_cache():
 
 
 def save_cache(cache):
-    os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
-    tmp = f"{CACHE_FILE}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(cache, f)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, CACHE_FILE)
+    # A unique temp file per write: the plugin may run this concurrently, and
+    # two refreshes sharing one temp name would race on os.replace.
+    directory = os.path.dirname(CACHE_FILE)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".cognito-tokens-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(cache, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CACHE_FILE)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def token_request(fields):
