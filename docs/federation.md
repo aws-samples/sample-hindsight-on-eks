@@ -47,7 +47,7 @@ The `federation` object is only valid when `create_identity_provider = true`. Af
 
 ### Username prefix
 
-`provider_name` becomes the username prefix in Cognito: federated usernames look like `<provider_name>_<sub>` (e.g., `MyCorpOIDC_abc-123`). The per-user key Lambdas strip this prefix via the `COGNITO_IDP_PREFIX` environment variable (Terraform sets it to `<provider_name>_` when `federation` is configured), so the resulting alias matches the underlying subject. See [Username claim format](#username-claim-format) for how the auth extension applies the same stripping.
+`provider_name` becomes the username prefix in Cognito: federated usernames look like `<provider_name>_<sub>` (e.g., `MyCorpOIDC_abc-123`). The auth extension strips this prefix, so the resulting alias matches the underlying subject. See [Username claim format](#username-claim-format).
 
 ### Limitation: non-discoverable OIDC issuers
 
@@ -170,16 +170,6 @@ When users sign in via a federated IdP, the `username` claim in their Cognito ac
 The auth extension's `_extract_alias()` function (see `infra/hindsight/extensions/hindsight_cognito_auth/tenant.py`) handles this automatically: if the username contains `_`, the extension splits on the first underscore and uses the right-hand side as the alias. So `MySAMLIdP_alice` becomes the alias `alice` (sanitized to lowercase alphanumerics, with `_` and `-` preserved).
 
 This means the same user signing in via Cognito-native and via SAML produces a consistent alias — but only if the right-hand side after the IdP prefix matches. Configure your IdP's `username` (or `NameID`) attribute mapping to use a stable, low-cardinality identifier.
-
-## API key prefix configuration
-
-The Lambda functions that rotate and serve per-user API keys also strip the IdP prefix to map keys to aliases. They read `COGNITO_IDP_PREFIX` from environment, which Terraform populates conditionally:
-
-```hcl
-COGNITO_IDP_PREFIX = var.cognito_idp_name == "" ? "" : "${var.cognito_idp_name}_"
-```
-
-When `cognito_idp_name = ""` (Cognito-only), the Lambdas don't strip any prefix. When set (federated), the Lambdas strip `<provider_name>_`. No additional configuration needed.
 
 ## Troubleshooting
 

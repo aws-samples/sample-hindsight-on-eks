@@ -17,12 +17,46 @@ module "lb_controller_irsa" {
   tags = local.tags
 }
 
+# Helm installs CRDs only on first install, never on upgrade, so apply the
+# chart's CRDs explicitly before upgrading the controller. Vendored from the
+# chart's crds/crds.yaml for the pinned version. Controller >= v2.15 is
+# required for the alb.ingress.kubernetes.io/jwt-validation annotation.
+locals {
+  lb_controller_chart_version = "1.17.1" # controller v2.17.1
+  lb_controller_crds_file     = "${path.module}/lb-controller-crds/crds-${local.lb_controller_chart_version}.yaml"
+}
+
+resource "null_resource" "lb_controller_crds" {
+  triggers = {
+    crds_sha = filesha256(local.lb_controller_crds_file)
+  }
+
+  provisioner "local-exec" {
+    interpreter = ["bash", "-c"]
+    command     = <<-EOT
+      set -euo pipefail
+      KUBECONFIG_FILE="$(mktemp)"
+      export KUBECONFIG="$KUBECONFIG_FILE"
+      trap 'rm -f "$KUBECONFIG_FILE"' EXIT
+
+      aws eks update-kubeconfig \
+        --name "${module.eks.cluster_name}" \
+        --region "${var.aws_region}" \
+        --profile "${var.aws_profile}" >/dev/null
+
+      kubectl apply --server-side --force-conflicts -f "${local.lb_controller_crds_file}"
+    EOT
+  }
+
+  depends_on = [module.eks]
+}
+
 # Deploy the AWS Load Balancer Controller via Helm
 resource "helm_release" "lb_controller" {
   name       = "aws-load-balancer-controller"
   repository = "https://aws.github.io/eks-charts"
   chart      = "aws-load-balancer-controller"
-  version    = "1.8.4"
+  version    = local.lb_controller_chart_version
   namespace  = "kube-system"
 
   set {
@@ -71,7 +105,7 @@ resource "helm_release" "lb_controller" {
     value = "1"
   }
 
-  depends_on = [module.eks]
+  depends_on = [module.eks, null_resource.lb_controller_crds]
 }
 
 # Destroy-time drain: before the Load Balancer Controller is torn down, delete
@@ -169,6 +203,7 @@ resource "null_resource" "alb_drain" {
     helm_release.hindsight,
     kubernetes_ingress_v1.control_plane_public,
     kubernetes_ingress_v1.control_plane_internal,
+    kubernetes_ingress_v1.oauth_discovery,
     # Keep the controller's IRSA role/policy alive until alb_drain finishes, so the
     # controller retains its elasticloadbalancing IAM permissions while draining.
     module.lb_controller_irsa,

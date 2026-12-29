@@ -4,10 +4,10 @@ locals {
   cognito_domain_prefix = local.create_pool ? aws_cognito_user_pool_domain.hindsight[0].domain : var.cognito_domain_prefix
   cognito_domain        = "${local.cognito_domain_prefix}.auth.${var.aws_region}.amazoncognito.com"
   cognito_issuer        = "https://cognito-idp.${var.aws_region}.amazonaws.com/${local.cognito_user_pool_id}"
+  cognito_jwks_url      = "${local.cognito_issuer}/.well-known/jwks.json"
 
   # IdP name: federation provider on the created pool, else the BYO var.
-  cognito_idp_name   = local.create_pool ? (var.federation != null ? var.federation.provider_name : "") : var.cognito_idp_name
-  cognito_idp_prefix = local.cognito_idp_name == "" ? "" : "${local.cognito_idp_name}_"
+  cognito_idp_name = local.create_pool ? (var.federation != null ? var.federation.provider_name : "") : var.cognito_idp_name
 
   # Base URL MCP clients use to reach the API. The auth extension advertises it in
   # OAuth discovery (RFC 9728), so it must match the URL in the MCP client config.

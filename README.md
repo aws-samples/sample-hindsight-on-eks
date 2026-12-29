@@ -9,10 +9,9 @@ A reference deployment of [Hindsight](https://github.com/vectorize-io/hindsight)
 - **EKS** running the Hindsight API, worker, and Control Plane pods — on **Fargate** by default, or **EKS Auto Mode** via `compute_mode = "auto"`
 - **Aurora Serverless v2 (PostgreSQL + pgvector)** for memory storage, scales to near-zero when idle
 - **S3** bucket for file uploads
-- **Application Load Balancer** with two hostnames (API + dashboard) and TLS via ACM
+- **Application Load Balancer** with two hostnames (API + dashboard) and TLS via ACM; the ALB validates Cognito JWTs on every API request
 - **Cognito** user pool for authentication (PKCE for MCP clients, OIDC for the dashboard)
 - **Bedrock** as the LLM, embeddings, and reranker provider, brokered through a LiteLLM proxy for SigV4 auth
-- **Per-user API key system** — Lambda-based daily key rotation with Secrets Manager + K8s secret sync
 
 For a deeper walkthrough of components and design decisions, see [`docs/architecture.md`](docs/architecture.md).
 For step-by-step deployment, see [`docs/deployment.md`](docs/deployment.md).
@@ -21,9 +20,9 @@ For optional SAML/OIDC federation setup, see [`docs/federation.md`](docs/federat
 ## Prerequisites
 
 - AWS CLI configured with appropriate credentials (`aws configure`)
-- Terraform >= 1.5.0
+- Terraform >= 1.7.0
 - kubectl
-- Python 3 (for auth scripts — no pip packages required)
+- Python 3 (for `config/apply.py`)
 - A Cognito User Pool with an identity provider configured (e.g., your IdP)
 - A Route 53 hosted zone for your domain
 - An AWS account with Bedrock model access enabled for:
@@ -46,53 +45,56 @@ Deployment takes ~10 minutes (Fargate pod scheduling is slow). To deploy on EKS 
 
 ## Authentication
 
-Hindsight supports two authentication methods:
+Every API request needs a Cognito JWT from the deployment's user pool. With `public_endpoint = true` the ALB checks the token before the request reaches Hindsight, and the auth extension checks it again in the pod.
 
-| Method | Used by | Token lifetime | How to authenticate |
-|--------|---------|---------------|---------------------|
-| **Per-user API key** | The coding-agents plugin, config scripts, direct API calls | 24 hours (rotated daily at 05:00 UTC) | `./config/hindsight-auth.sh` |
-| **OAuth2/PKCE (JWT)** | MCP clients (optional, see [MCP Servers (Optional)](#mcp-servers-optional)) | 12 hours | `opencode mcp auth <server>` |
+| Client | Token | How it gets one |
+|--------|-------|-----------------|
+| **MCP clients** (optional, see [MCP Servers (Optional)](#mcp-servers-optional)) | Cognito access token (OAuth2/PKCE, 12 hours) | `opencode mcp auth <server>`, or `/mcp` in Claude Code |
+| **Coding-agents plugin** | Cognito access token | `apiHeadersCommand` in `~/.hindsight/coding-agent.json` runs `config/hindsight-token.py` (see [Configure](#configure)) |
+| **Scripts** (`config/apply.py`, `curl`) | Cognito access token | `HINDSIGHT_API_TOKEN_COMMAND` running `config/hindsight-token.py`, or `HINDSIGHT_API_TOKEN` |
 
-Both methods sign in through Cognito (federated to your IdP if configured) in the browser. The API key flow swaps the JWT for a stable `hsk_*` key that works in any tool. The day-to-day setup only needs the API key.
+All of them sign in through Cognito (federated to your IdP if configured). Static API keys are not supported.
 
-### Daily Auth Routine
+### Getting a token
 
-Run once per day (or when memory calls start returning 401):
+`config/hindsight-token.py` (Python standard library only, no venv) prints a Cognito access token using the MCP client's PKCE flow:
 
 ```bash
-./config/hindsight-auth.sh
+export HINDSIGHT_COGNITO_DOMAIN="$(terraform -chdir=infra/hindsight output -raw cognito_hosted_ui_domain)"
+export HINDSIGHT_COGNITO_CLIENT_ID="$(terraform -chdir=infra/hindsight output -raw mcp_client_id)"
+
+python3 config/hindsight-token.py login   # once: opens a browser, caches the tokens
+python3 config/hindsight-token.py         # prints a valid access token
 ```
 
-The script needs the `HINDSIGHT_COGNITO_*` and `HINDSIGHT_KEY_ENDPOINT` environment variables (see [`config/README.md`](config/README.md)). It opens a browser for Cognito sign-in and fetches your personal API key from `auth.<your-domain>/my-key`. It saves the key in two places (both mode 0600):
+- `login` caches the access, ID and refresh tokens in `~/.hindsight/cognito-tokens.json` (mode 0600; override with `HINDSIGHT_TOKEN_CACHE`).
+- Without arguments it never opens a browser. It refreshes the token when fewer than 5 minutes remain, and exits 1 with `run: hindsight-token.py login` once the refresh token has expired. The MCP client's refresh token lasts 12 hours, so you sign in about once a day.
+- `HINDSIGHT_AUTH_CALLBACK_PORT` (default `19876`) must be one of the MCP client's callback URLs (`http://localhost:19876/callback` is included). MCP clients use the same port for their OAuth callback, so don't run `hindsight-token.py login` while an MCP sign-in is in progress; it fails to bind the port.
 
-- `~/.hindsight/token`, used by scripts and `HINDSIGHT_API_TOKEN`
-- `apiToken` in `~/.hindsight/coding-agent.json`, but only if that file already exists
+Any other command that prints a Cognito JWT from an allow-listed client also works. The auth extension accepts tokens from an explicit allow-list of app clients in the pool:
 
-The second write is what keeps a long-running agent working. A background service such as `opencode serve` keeps the environment it started with, so `HINDSIGHT_API_TOKEN` goes stale after rotation. The plugin, though, re-reads `apiToken` from its config file whenever a request is rejected, so it picks up the new key without a restart.
+- the MCP client (`terraform output mcp_client_id`), always
+- any client ID in `cognito_allowed_client_ids` (default `[]`)
 
-The script uses only the Python standard library, so it needs no venv or `pip install`.
+Access tokens are matched on their `client_id` claim and ID tokens on `aud`. Tokens from other clients, or with any other `token_use`, are rejected. Prefer access tokens (`hindsight-token.py` or MCP OAuth). ID tokens are accepted only for clients in `cognito_allowed_client_ids`, because some CLIs only hold an ID token. ID tokens are meant for the client app, not as bearer tokens, so accepting them is a deliberate trade-off.
 
 ### Shell Environment
 
 For scripts and direct API calls, add this to your `~/.zshrc`:
 
 ```bash
-# Hindsight API key (cached by hindsight-auth.sh)
-export HINDSIGHT_API_TOKEN=$(cat ~/.hindsight/token 2>/dev/null)
 export HINDSIGHT_API_URL="https://<your-domain>"
+export HINDSIGHT_COGNITO_DOMAIN="<terraform output cognito_hosted_ui_domain>"
+export HINDSIGHT_COGNITO_CLIENT_ID="<terraform output mcp_client_id>"
+# Used by config/apply.py
+export HINDSIGHT_API_TOKEN_COMMAND="python3 /path/to/repo/config/hindsight-token.py"
 ```
+
+> **Do not export `HINDSIGHT_API_TOKEN` in your shell profile** (for example from `~/.hindsight/token`). The plugin reads it
+> as `apiToken`, which overrides `apiHeadersCommand` and causes 401s.
 
 > **Do not export `HINDSIGHT_BANK_ID`.** The coding-agents plugin treats it as a fixed bank, so
 > every repo ends up writing to that one bank instead of its own.
-
-### How API Keys Work
-
-- A Lambda runs daily at 05:00 UTC, listing all enabled Cognito users
-- Each user gets a unique `hsk_<32-hex-chars>` key
-- Both current and previous keys are valid (24-hour grace period during rotation)
-- Keys are stored in AWS Secrets Manager and synced to a K8s secret
-- The tenant extension validates keys by lookup (O(1) hash map, no network call)
-- No AWS credentials needed on developer laptops — just the cached `hsk_*` key
 
 ## Memory Client: hindsight-coding-agents Plugin
 
@@ -126,17 +128,17 @@ cd infra/hindsight
 mkdir -p ~/.hindsight
 terraform output -raw coding_agent_config | python3 -m json.tool > ~/.hindsight/coding-agent.json
 chmod 600 ~/.hindsight/coding-agent.json
-cd ../..
-./config/hindsight-auth.sh   # fills in apiToken
 ```
 
-The result looks like this:
+The script path is filled in from the clone you ran Terraform in; change it if the plugin runs on another machine. Sign in once with `python3 config/hindsight-token.py login` (see [Getting a token](#getting-a-token)). The result looks like this:
 
 ```json
 {
   "serverMode": "self-hosted",
   "apiUrl": "https://<your-domain>",
-  "apiToken": "<your hsk_* key>",
+  "apiHeadersCommand": {
+    "Authorization": "printf 'Bearer %s' \"$(HINDSIGHT_COGNITO_DOMAIN=<prefix>.auth.<region>.amazoncognito.com HINDSIGHT_COGNITO_CLIENT_ID=<mcp client id> python3 /path/to/sample-hindsight-on-eks/config/hindsight-token.py)\""
+  },
   "bankIdTemplate": "project-{gitProject}",
   "dynamicBankId": true
 }
@@ -145,9 +147,11 @@ The result looks like this:
 | Field | Why it's set this way |
 |-------|-----------------------|
 | `serverMode: self-hosted` | Use this deployment rather than Hindsight Cloud or a local daemon |
-| `apiToken` | Written by `hindsight-auth.sh` on every run. Don't edit it by hand. |
+| `apiHeadersCommand.Authorization` | The plugin runs the command on the first request and again after a 401, so an expired token is replaced without a restart. The Cognito variables are inline because the plugin runs the command without your shell profile. Any other command that prints a JWT from an allow-listed client also works (see [Getting a token](#getting-a-token)). |
 | `bankIdTemplate: project-{gitProject}` | Upstream's default is `coding-agent::{gitProject}`. The `project-` prefix matches the shared-bank naming in the auth extension (`tenant.py`). |
 | `dynamicBankId: true` | Resolve the bank per repo, not as one fixed bank |
+
+Don't set `apiToken`. The plugin uses it for its own `Authorization` header, which conflicts with the one from `apiHeadersCommand`, and static keys are no longer accepted.
 
 Other settings worth knowing about (the defaults are fine to start with):
 
@@ -193,9 +197,13 @@ start it from a shell that does **not** export `HINDSIGHT_BANK_ID`.
 In a session inside a git repo, ask the agent to run `hindsight_diagnose`. You should see:
 
 - `bank_id: project-<repo>` (not a personal alias or the bank from `HINDSIGHT_BANK_ID`)
-- `credential.api_token_in_use: true` and `api_token_matches_config: true`
 
-If the bank is wrong, check the agent process's environment for a stale `HINDSIGHT_BANK_ID`.
+If the bank is wrong, check the agent process's environment for a stale `HINDSIGHT_BANK_ID`. If
+requests get a 401, run the token command by hand: it must print a current JWT from an allow-listed
+client of the pool. A failing token command doesn't show up as its own error: `printf` still sends
+`Bearer ` with an empty token, and the plugin only sees the 401. If the command asks you to log in,
+run `hindsight-token.py login`. Also check the agent's environment for a stale `HINDSIGHT_API_TOKEN`,
+which overrides `apiHeadersCommand`.
 
 ### Caveats
 
@@ -273,8 +281,9 @@ source venv/bin/activate
 ### Applying Configuration
 
 ```bash
-# Ensure your API key is set
-export HINDSIGHT_API_TOKEN=$(cat ~/.hindsight/token)
+# With HINDSIGHT_COGNITO_DOMAIN and HINDSIGHT_COGNITO_CLIENT_ID exported (see Getting a token)
+export HINDSIGHT_API_TOKEN_COMMAND="python3 /path/to/repo/config/hindsight-token.py"
+export HINDSIGHT_API_URL="https://<your-domain>"
 
 # Apply your personal bank config
 python apply.py personal
@@ -320,9 +329,8 @@ https://cp.<your-domain>
 ```
 .
 ├── config/
-│   ├── hindsight-auth.sh   # PKCE auth script (fetches API key)
-│   ├── hindsight-auth.py   # Auth implementation (stdlib only; also updates coding-agent.json)
 │   ├── apply.py            # Bank configuration script
+│   ├── hindsight-token.py  # Prints a Cognito access token (PKCE login, silent refresh)
 │   ├── setup-venv.sh       # Virtual env setup for apply.py
 │   ├── requirements.txt    # Python deps (hindsight-client>=0.7.2 from PyPI)
 │   └── banks/
@@ -335,21 +343,17 @@ https://cp.<your-domain>
 │       ├── eks.tf          # EKS Fargate cluster, CoreDNS addon
 │       ├── rds.tf          # Aurora Serverless v2 PostgreSQL
 │       ├── s3.tf           # S3 bucket, IAM policies (S3 + Bedrock)
-│       ├── alb.tf          # AWS Load Balancer Controller
+│       ├── alb.tf          # AWS Load Balancer Controller (+ CRD upgrade step)
 │       ├── auth.tf         # Cognito app clients (MCP + ALB OIDC)
 │       ├── dns.tf          # ACM certificate, Route 53 records
-│       ├── hindsight.tf    # Hindsight Helm release, IRSA, K8s secret
-│       ├── api-keys.tf     # Secrets Manager, rotation Lambda, EKS access
-│       ├── api-keys-gateway.tf  # API Gateway for key retrieval
+│       ├── hindsight.tf    # Hindsight Helm release, ingresses, IRSA, K8s secret
+│       ├── api-keys-retired.tf  # removed {} block for the retired API-key seed secret
 │       ├── litellm-proxy.tf # LiteLLM proxy (Bedrock auth via IRSA)
 │       ├── outputs.tf      # API URL, coding-agent.json template, OpenCode MCP config
 │       ├── variables.tf
 │       ├── extensions/
 │       │   └── hindsight_cognito_auth/  # Custom Python auth extension
-│       ├── lambda/
-│       │   ├── rotate-api-keys/   # Daily key rotation (Cognito -> keys)
-│       │   ├── get-api-key/       # Key retrieval (JWT -> user's key)
-│       │   └── layers/            # Lambda layer build scripts
+│       ├── lb-controller-crds/  # Vendored AWS Load Balancer Controller CRDs
 │       └── values/
 │           └── hindsight.yaml  # Helm values override
 └── docs/
