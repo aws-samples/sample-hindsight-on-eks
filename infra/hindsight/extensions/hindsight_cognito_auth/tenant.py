@@ -41,12 +41,12 @@ class CognitoTenantExtension(TenantExtension):
         # discovery) plus any extra clients in cognito_allowed_client_ids
         # (comma-separated). Access tokens carry the client in "client_id";
         # ID tokens carry it in "aud".
+        if not config.get("cognito_client_id"):
+            raise ValueError("HINDSIGHT_API_TENANT_COGNITO_CLIENT_ID is required.")
         extra = config.get("cognito_allowed_client_ids") or ""
         self.client_ids = {
             c.strip() for c in [config.get("cognito_client_id") or "", *extra.split(",")] if c.strip()
         }
-        if not config.get("cognito_client_id"):
-            raise ValueError("HINDSIGHT_API_TENANT_COGNITO_CLIENT_ID is required.")
 
         # Internal API key for service-to-service calls (CP -> API)
         self._internal_api_key = os.environ.get("HINDSIGHT_CP_DATAPLANE_API_KEY")
@@ -90,15 +90,17 @@ class CognitoTenantExtension(TenantExtension):
 
             # Cognito access tokens carry "client_id" and no "aud"; ID tokens
             # carry the client in "aud". Require one of them to be allow-listed.
+            # ID tokens may carry "aud" as a string or (per RFC 7519) a list.
             token_use = payload.get("token_use")
             if token_use == "access":
-                token_client_id = payload.get("client_id")
+                token_clients = [payload.get("client_id")]
             elif token_use == "id":
-                token_client_id = payload.get("aud")
+                aud = payload.get("aud")
+                token_clients = aud if isinstance(aud, list) else [aud]
             else:
                 raise jwt.InvalidTokenError(f"Unsupported token_use '{token_use}'")
-            if token_client_id not in self.client_ids:
-                raise jwt.InvalidTokenError(f"Token client '{token_client_id}' is not allowed")
+            if not any(isinstance(c, str) and c in self.client_ids for c in token_clients):
+                raise jwt.InvalidTokenError(f"Token client {token_clients!r} is not allowed")
         except jwt.ExpiredSignatureError:
             raise AuthenticationError(
                 "Token expired",

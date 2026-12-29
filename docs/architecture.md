@@ -12,7 +12,7 @@ What makes this deployment notable: the ALB rejects unauthenticated API traffic 
 
 ![Component diagram: client, ingress & identity, EKS workloads (Fargate or Auto Mode), storage, Bedrock, and the per-user API key lifecycle](diagrams/component-diagram.drawio.svg)
 
-> The diagram still shows the per-user API key path (Lambdas, API Gateway, Secrets Manager). That path has been removed; all clients now authenticate with Cognito JWTs.
+> The diagram still shows the per-user API key path (Lambdas, API Gateway, Secrets Manager). That path has been removed; all clients now authenticate with Cognito JWTs. A redraw is tracked as a follow-up issue.
 
 ## Components
 
@@ -67,7 +67,7 @@ What makes this deployment notable: the ALB rejects unauthenticated API traffic 
 5. API pod processes retain/recall/reflect, persisting state to Aurora and reading/writing files in S3.
 
 ### Plugin and script path
-1. The coding-agents plugin runs the command in `apiHeadersCommand` (scripts use `HINDSIGHT_API_TOKEN` or `HINDSIGHT_API_TOKEN_COMMAND`). The command prints a Cognito ID or access token from an allow-listed client.
+1. The coding-agents plugin runs the command in `apiHeadersCommand` (scripts use `HINDSIGHT_API_TOKEN` or `HINDSIGHT_API_TOKEN_COMMAND`). By default that is `config/hindsight-token.py`, which prints a cached Cognito access token for the MCP client and refreshes it with the refresh token (12 hours).
 2. The client sends `Authorization: Bearer <JWT>` → ALB, which validates the JWT → API pod.
 3. The auth extension validates the JWT again and checks the allow-list.
 4. On a 401 the plugin re-runs the command and retries once.
@@ -132,6 +132,7 @@ The ALB checks that a token comes from the user pool. The auth extension (`tenan
 - Access tokens are matched on the `client_id` claim; ID tokens on `aud`. Any other `token_use` is rejected.
 - The MCP client is always allowed. Extra clients from the same pool, such as a CLI that issues ID tokens, go in `cognito_allowed_client_ids` (default `[]`), passed to the pod as `HINDSIGHT_API_TENANT_COGNITO_ALLOWED_CLIENT_IDS`.
 - Tokens from any other client are rejected. (Earlier versions skipped this check when a token had no `client_id`.)
+- Access tokens are preferred: `config/hindsight-token.py` and MCP OAuth both send one. ID tokens are accepted for clients in `cognito_allowed_client_ids` because some CLIs only hold an ID token. An ID token is meant for the client app, not as a bearer token, so accepting it is a deliberate trade-off.
 - The state file is local (`*.tfstate` is in `.gitignore`). For team deployments, configure an S3 backend with state locking. This sample does not include an S3 backend by default.
 
 ## Repo structure
@@ -150,5 +151,6 @@ The ALB checks that a token comes from the user pool. The auth extension (`tenan
 │   └── values/          (Helm values overrides)
 └── config/              (bank configuration tooling)
     ├── banks/           (personal.py, shared.py — bank definitions)
-    └── apply.py
+    ├── apply.py
+    └── hindsight-token.py (prints a Cognito access token)
 ```

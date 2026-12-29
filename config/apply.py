@@ -26,8 +26,12 @@ def _token_from_command(command: str) -> str:
     import subprocess
 
     try:
-        out = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=30, check=True)
-    except (subprocess.SubprocessError, OSError):
+        out = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=30)
+    except (subprocess.SubprocessError, OSError) as e:
+        print(f"  HINDSIGHT_API_TOKEN_COMMAND failed: {e}", file=sys.stderr)
+        return ""
+    if out.returncode != 0:
+        print(f"  HINDSIGHT_API_TOKEN_COMMAND exited {out.returncode}: {out.stderr.strip()[:500]}", file=sys.stderr)
         return ""
     return out.stdout.strip()
 
@@ -52,7 +56,15 @@ def main():
         parser.print_help()
         sys.exit(1)
 
-    # The public endpoint only accepts a Cognito JWT from the user pool.
+    # The public endpoint only accepts a Cognito JWT from the user pool. A
+    # retired per-user hsk_* key (old shell profile line) is ignored.
+    if API_TOKEN.startswith("hsk_"):
+        print(
+            "  Warning: ignoring HINDSIGHT_API_TOKEN, it holds a retired hsk_* API key. "
+            "Remove the `export HINDSIGHT_API_TOKEN=...` line from your shell profile.",
+            file=sys.stderr,
+        )
+        API_TOKEN = ""
     if not API_TOKEN and TOKEN_COMMAND:
         API_TOKEN = _token_from_command(TOKEN_COMMAND)
         if API_TOKEN:

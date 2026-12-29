@@ -162,7 +162,15 @@ terraform output -raw coding_agent_config | python3 -m json.tool > ~/.hindsight/
 chmod 600 ~/.hindsight/coding-agent.json
 ```
 
-In the file, replace `<command that prints a Cognito JWT>` in `apiHeadersCommand.Authorization` with a command that prints an ID or access token for your Cognito user. The token must come from the MCP client or a client listed in `cognito_allowed_client_ids` (see [Authentication](../README.md#authentication)). Don't set `apiToken`.
+In the file, replace `<repo>` in `apiHeadersCommand.Authorization` with the absolute path of your clone. The command already sets the Cognito domain and MCP client ID inline, because the plugin runs it without your shell profile. Sign in once:
+
+```bash
+HINDSIGHT_COGNITO_DOMAIN="$(terraform output -raw cognito_hosted_ui_domain)" \
+HINDSIGHT_COGNITO_CLIENT_ID="$(terraform output -raw mcp_client_id)" \
+  python3 ../../config/hindsight-token.py login
+```
+
+The refresh token lasts 12 hours, so you sign in about once a day. Any other command that prints a JWT from the MCP client or a client in `cognito_allowed_client_ids` also works (see [Authentication](../README.md#authentication)). Don't set `apiToken`, and don't export `HINDSIGHT_API_TOKEN`: the plugin reads it as `apiToken`, which overrides `apiHeadersCommand`.
 
 Install the plugin for your agent(s), then restart them:
 
@@ -178,7 +186,7 @@ On OpenCode 2.x, move the entry the installer adds under `plugin` into your `plu
 
 These are the optional personal and shared banks you reach over MCP. The coding-agents plugin creates and configures its own `project-*` banks.
 
-`apply.py` needs `HINDSIGHT_API_URL` and a Cognito JWT, either in `HINDSIGHT_API_TOKEN` or from the command in `HINDSIGHT_API_TOKEN_COMMAND` (see [`config/README.md`](../config/README.md)).
+`apply.py` needs `HINDSIGHT_API_URL` and a Cognito JWT, either in `HINDSIGHT_API_TOKEN` or from the command in `HINDSIGHT_API_TOKEN_COMMAND`. The simplest setup is `export HINDSIGHT_API_TOKEN_COMMAND="python3 /path/to/repo/config/hindsight-token.py"` with `HINDSIGHT_COGNITO_DOMAIN` and `HINDSIGHT_COGNITO_CLIENT_ID` exported (see [`config/README.md`](../config/README.md)).
 
 ```bash
 cd config
@@ -241,8 +249,26 @@ If you instead want Terraform to create the pool **and** attach your corporate I
 Applying this version to a deployment created by an earlier version of the sample:
 
 - **AWS Load Balancer Controller** moves from Helm chart 1.8.4 (controller v2.8.3) to 1.17.1 (v2.17.1), which the ALB `jwt-validation` annotation requires. Helm never upgrades CRDs, so Terraform first applies the vendored CRDs (`lb-controller-crds/crds-1.17.1.yaml`) with `kubectl apply --server-side`, then upgrades the chart. The existing IRSA policy already covers v2.17.1.
-- **Per-user API keys are removed.** The plan destroys the key rotation Lambda, the key-retrieval API Gateway at `auth.<hindsight_domain>`, the `hindsight/api-keys` Secrets Manager secret, the Lambda layer, and the Lambda's EKS access entry. The old seed secret version is dropped from state without being destroyed (`api-keys-retired.tf`). Reconfigure clients to send Cognito JWTs (see [Step 7](#step-7-connect-coding-agents)): remove `apiToken` from `~/.hindsight/coding-agent.json` and set `apiHeadersCommand`. `~/.hindsight/token` is no longer used and can be deleted.
+- **Per-user API keys are removed.** The plan destroys the key rotation Lambda, the key-retrieval API Gateway at `auth.<hindsight_domain>`, the `hindsight/api-keys` Secrets Manager secret, the Lambda layer, and the Lambda's EKS access entry. The old seed secret version is dropped from state without being destroyed (`api-keys-retired.tf`). Follow the steps below. `~/.hindsight/token` is no longer used and can be deleted.
 - Optionally set `coredns_addon_version` to pin the CoreDNS add-on. Left at `null` it tracks the EKS default, which can show up as a diff in later plans.
+
+Upgrade steps:
+
+1. **Before `terraform apply`, move clients to Cognito tokens.** Plugin users switch to `apiHeadersCommand` from the new `coding_agent_config` output and remove `apiToken` (see [Step 7](#step-7-connect-coding-agents)). Scripts switch to `HINDSIGHT_API_TOKEN_COMMAND` with `config/hindsight-token.py`. Remove any `export HINDSIGHT_API_TOKEN=$(cat ~/.hindsight/token)` line from shell profiles: the plugin reads `HINDSIGHT_API_TOKEN` as `apiToken`, which overrides `apiHeadersCommand` and causes 401s. A running agent service (for example `opencode serve`) keeps its old environment, so restart it from a fresh shell.
+2. **Apply in a quiet window.** The apply replaces the ALB security group's inbound rules (block syntax becomes attribute syntax, with new descriptions). AWS removes and re-adds the 443 rule, which can briefly drop connections.
+3. **After apply, remove the old key mount and secret.** The old `patch_api_envfrom` step added `envFrom: secretRef hindsight-api-keys` to the `hindsight-api` deployment with `kubectl patch`. Helm may keep that field. The secret was created by the rotation Lambda, not Terraform, so it survives the apply and still holds every user's old keys.
+
+   ```bash
+   kubectl get deploy hindsight-api -n hindsight -o jsonpath='{.spec.template.spec.containers[0].envFrom}'
+   # if hindsight-api-keys is listed, note its index N (0-based) and remove it:
+   kubectl patch deploy hindsight-api -n hindsight --type=json \
+     -p '[{"op":"remove","path":"/spec/template/spec/containers/0/envFrom/N"}]'
+   kubectl rollout status deploy/hindsight-api -n hindsight
+   kubectl delete secret hindsight-api-keys -n hindsight
+   ```
+
+   Delete the secret only after the reference is gone. Otherwise new API pods fail with `CreateContainerConfigError`.
+4. **Secret name reuse.** The `hindsight/api-keys` Secrets Manager secret is deleted with a 30-day recovery window, so the same name can't be reused for 30 days.
 
 ## Teardown
 
